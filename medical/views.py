@@ -1,11 +1,14 @@
 import base64
 import io
+import os
+import binascii
 from datetime import datetime, timezone
 import pyotp
 import qrcode
+from cryptography.exceptions import InvalidTag
 from django.conf import settings
 from django.contrib.auth import authenticate
-from django.http import HttpResponse
+from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
@@ -16,10 +19,19 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.exceptions import TokenError
 
 from .audit_logging import get_client_ip, log_security_event
 from .models import AccessLog, Consultation, PatientProfile, RendezVous, ResultatAnalyse, User
-from .permissions import IsAdminRole, enforce_patient_access
+from .crypto import decrypt_bytes
+from .permissions import (
+    IsAdminRole,
+    IsMedecinTOTPSetupAllowed,
+    IsTOTPReady,
+    MedicalRecordWritePermission,
+    RendezVousPermission,
+    enforce_patient_access,
+)
 from .serializers import (
     AccessLogSerializer,
     ConsultationSerializer,
@@ -60,6 +72,7 @@ class LoginView(APIView):
         username = request.data.get("username", "").strip()
         password = request.data.get("password", "")
         totp_code = request.data.get("totp_code", "").strip()
+        recovery_code = request.data.get("recovery_code", "").strip()
 
         user = authenticate(request, username=username, password=password)
         if user is None:
@@ -72,21 +85,58 @@ class LoginView(APIView):
             return Response({"detail": "Identifiants invalides."}, status=status.HTTP_401_UNAUTHORIZED)
 
         if user.role == "medecin" and user.totp_enabled:
-            if not totp_code:
+            if recovery_code:
+                if not user.consume_totp_recovery_code(recovery_code):
+                    log_security_event(
+                        event_type="auth_totp_failed",
+                        status="failed",
+                        user=user,
+                        request=request,
+                        details="Code de récupération invalide ou déjà utilisé",
+                    )
+                    return Response(
+                        {"detail": "Code de récupération invalide ou déjà utilisé."},
+                        status=status.HTTP_401_UNAUTHORIZED,
+                    )
+                log_security_event(
+                    event_type="totp_recovery_used",
+                    status="success",
+                    user=user,
+                    request=request,
+                )
+            elif not totp_code:
                 return Response(
                     {"detail": "Code TOTP requis pour les médecins.", "totp_required": True},
                     status=status.HTTP_403_FORBIDDEN,
                 )
-            totp = pyotp.TOTP(user.get_totp_secret())
-            if not totp.verify(totp_code, valid_window=1):
-                log_security_event(
-                    event_type="auth_totp_failed",
-                    status="failed",
-                    user=user,
-                    request=request,
-                    details="Code TOTP invalide",
-                )
-                return Response({"detail": "Code TOTP invalide."}, status=status.HTTP_401_UNAUTHORIZED)
+            else:
+                totp = pyotp.TOTP(user.get_totp_secret())
+                if not totp.verify(totp_code, valid_window=1):
+                    log_security_event(
+                        event_type="auth_totp_failed",
+                        status="failed",
+                        user=user,
+                        request=request,
+                        details="Code TOTP invalide",
+                    )
+                    return Response({"detail": "Code TOTP invalide."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        if user.role == "medecin" and not user.totp_enabled:
+            refresh = RefreshToken.for_user(user)
+            log_security_event(
+                event_type="totp_setup_required",
+                status="warning",
+                user=user,
+                request=request,
+            )
+            return Response(
+                {
+                    "access": str(refresh.access_token),
+                    "refresh": str(refresh),
+                    "user": UserSerializer(user).data,
+                    "totp_setup_required": True,
+                }
+            )
 
         now_hour = datetime.now(timezone.utc).hour
         if user.role == "medecin" and (now_hour < settings.CLINIC_OPEN_HOUR or now_hour >= settings.CLINIC_CLOSE_HOUR):
@@ -123,8 +173,33 @@ class MeView(APIView):
         return Response(UserSerializer(request.user).data)
 
 
-class TOTPSetupView(APIView):
+class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"
+
+    def post(self, request):
+        refresh_token = request.data.get("refresh", "").strip()
+        if not refresh_token:
+            return Response({"detail": "Refresh token requis."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            RefreshToken(refresh_token).blacklist()
+        except (TokenError, ValueError):
+            return Response({"detail": "Refresh token invalide."}, status=status.HTTP_400_BAD_REQUEST)
+
+        log_security_event(
+            event_type="auth_logout_success",
+            status="success",
+            user=request.user,
+            request=request,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class TOTPSetupView(APIView):
+    permission_classes = [IsMedecinTOTPSetupAllowed]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "totp"
 
     def post(self, request):
         user = request.user
@@ -143,7 +218,9 @@ class TOTPSetupView(APIView):
 
 
 class TOTPVerifyView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsMedecinTOTPSetupAllowed]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "totp"
 
     def post(self, request):
         code = request.data.get("code", "").strip()
@@ -154,13 +231,17 @@ class TOTPVerifyView(APIView):
         if pyotp.TOTP(secret).verify(code, valid_window=1):
             user.totp_enabled = True
             user.save(update_fields=["totp_enabled"])
+            recovery_codes = user.generate_totp_recovery_codes()
             log_security_event(event_type="totp_enabled", status="success", user=user, request=request)
-            return Response({"detail": "Authentification à deux facteurs activée."})
+            return Response({
+                "detail": "Authentification à deux facteurs activée.",
+                "recovery_codes": recovery_codes,
+            })
         return Response({"detail": "Code TOTP invalide."}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class MedecinListView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsTOTPReady]
 
     def get(self, request):
         medecins = User.objects.filter(role="medecin")
@@ -190,6 +271,7 @@ class PatientViewSet(viewsets.ReadOnlyModelViewSet):
 
 class RendezVousViewSet(viewsets.ModelViewSet):
     serializer_class = RendezVousSerializer
+    permission_classes = [RendezVousPermission]
 
     def get_queryset(self):
         user = self.request.user
@@ -213,6 +295,7 @@ class RendezVousViewSet(viewsets.ModelViewSet):
 
 class ConsultationViewSet(viewsets.ModelViewSet):
     serializer_class = ConsultationSerializer
+    permission_classes = [MedicalRecordWritePermission]
 
     def get_queryset(self):
         user = self.request.user
@@ -231,6 +314,19 @@ class ConsultationViewSet(viewsets.ModelViewSet):
         _record_access(request, consultation.patient, "consultation_viewed", "consultation", consultation.id)
         return Response(self.get_serializer(consultation).data)
 
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        serializer = self.get_serializer(queryset, many=True)
+        for consultation in queryset:
+            _record_access(
+                request,
+                consultation.patient,
+                "consultation_list_viewed",
+                "consultation",
+                consultation.id,
+            )
+        return Response(serializer.data)
+
     def perform_create(self, serializer):
         if self.request.user.role != "medecin":
             raise PermissionDenied("Seul un médecin peut saisir une consultation.")
@@ -242,7 +338,7 @@ class ConsultationViewSet(viewsets.ModelViewSet):
 
 
 class OrdonnancePDFView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsTOTPReady]
 
     def get(self, request, pk):
         consultation = get_object_or_404(Consultation, pk=pk)
@@ -278,6 +374,7 @@ class OrdonnancePDFView(APIView):
 
 class ResultatAnalyseViewSet(viewsets.ModelViewSet):
     serializer_class = ResultatAnalyseSerializer
+    permission_classes = [MedicalRecordWritePermission]
 
     def get_queryset(self):
         user = self.request.user
@@ -296,6 +393,19 @@ class ResultatAnalyseViewSet(viewsets.ModelViewSet):
         _record_access(request, analyse.patient, "analyse_viewed", "resultat_analyse", analyse.id)
         return Response(self.get_serializer(analyse).data)
 
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        serializer = self.get_serializer(queryset, many=True)
+        for analyse in queryset:
+            _record_access(
+                request,
+                analyse.patient,
+                "analyse_list_viewed",
+                "resultat_analyse",
+                analyse.id,
+            )
+        return Response(serializer.data)
+
     def perform_create(self, serializer):
         if self.request.user.role != "medecin":
             raise PermissionDenied("Seul un médecin peut déposer un résultat d'analyse.")
@@ -304,6 +414,47 @@ class ResultatAnalyseViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Vous ne pouvez déposer des résultats que pour vos patients.")
         analyse = serializer.save(medecin=self.request.user)
         _record_access(self.request, patient, "analyse_uploaded", "resultat_analyse", analyse.id)
+
+
+class ResultatAnalyseFichierView(APIView):
+    permission_classes = [IsTOTPReady]
+
+    def get(self, request, pk):
+        analyse = get_object_or_404(ResultatAnalyse, pk=pk)
+        if not analyse.fichier:
+            raise PermissionDenied("Aucun fichier associé à cette analyse.")
+        if not enforce_patient_access(request, analyse.patient, "resultat_analyse_fichier", analyse.id):
+            raise PermissionDenied("Accès refusé à ce fichier d'analyse.")
+
+        _record_access(
+            request,
+            analyse.patient,
+            "analyse_file_downloaded",
+            "resultat_analyse",
+            analyse.id,
+        )
+        analyse.fichier.open("rb")
+        stored_bytes = analyse.fichier.read()
+        analyse.fichier.close()
+
+        if analyse.fichier_chiffre:
+            try:
+                plaintext = decrypt_bytes(stored_bytes)
+            except (InvalidTag, ValueError, binascii.Error):
+                raise PermissionDenied("Fichier corrompu ou altéré.")
+        else:
+            plaintext = stored_bytes
+
+        filename = analyse.fichier_original_name or os.path.basename(analyse.fichier.name)
+        content_type = analyse.fichier_content_type or "application/octet-stream"
+        response = FileResponse(
+            io.BytesIO(plaintext),
+            as_attachment=True,
+            filename=filename,
+            content_type=content_type,
+        )
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 
 class AccessLogViewSet(viewsets.ReadOnlyModelViewSet):

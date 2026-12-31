@@ -51,3 +51,87 @@ class IsMedecinOrSecretaireOrAdmin(BasePermission):
             and request.user.is_authenticated
             and request.user.role in ("medecin", "secretaire", "admin")
         )
+
+
+class RendezVousPermission(BasePermission):
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+        if request.user.role == "medecin" and not request.user.totp_enabled:
+            return False
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return True
+        if request.method == "POST":
+            return request.user.role in ("patient", "secretaire", "admin")
+        return True
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if user.role == "medecin" and not user.totp_enabled:
+            return False
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            if user.role in ("admin", "secretaire"):
+                return True
+            if user.role == "patient":
+                return obj.patient.user_id == user.id
+            if user.role == "medecin":
+                return obj.medecin_id == user.id
+            return False
+        if user.role in ("admin", "secretaire"):
+            return True
+        if user.role == "medecin":
+            return obj.medecin_id == user.id
+        return False
+
+
+class MedicalRecordWritePermission(BasePermission):
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+        if request.user.role == "medecin" and not request.user.totp_enabled:
+            return False
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return True
+        if request.method == "POST":
+            return request.user.role == "medecin"
+        return True
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if user.role == "medecin" and not user.totp_enabled:
+            return False
+        patient = getattr(obj, "patient", None)
+        if not patient:
+            return False
+
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            if user.role == "admin":
+                return True
+            if user.role == "secretaire":
+                return False
+            return can_access_patient_medical_data(user, patient)
+
+        if request.method in ("PUT", "PATCH", "DELETE"):
+            if user.role == "medecin":
+                return patient.medecin_traitant_id == user.id
+            return False
+        return False
+
+
+class IsTOTPReady(BasePermission):
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+        if request.user.role == "medecin":
+            return bool(request.user.totp_enabled)
+        return True
+
+
+class IsMedecinTOTPSetupAllowed(BasePermission):
+    def has_permission(self, request, view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role == "medecin"
+            and not request.user.totp_enabled
+        )
